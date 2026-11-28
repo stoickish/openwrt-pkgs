@@ -4,16 +4,17 @@ mod jent_ffi;
 
 use std::ffi::CString;
 use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::thread;
 use std::time::Duration;
 
 use std::sync::Mutex;
 
+use jent_ffi::EntropyCollector;
 use libc::{
-    access, close, ioctl, open, openlog, syslog, F_OK, LOG_CONS, LOG_DAEMON, LOG_ERR, LOG_INFO,
-    LOG_PID, LOG_WARNING, O_WRONLY,
+    access, ioctl, openlog, syslog, F_OK, LOG_CONS, LOG_DAEMON, LOG_ERR, LOG_INFO, LOG_PID,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 // syslog readiness check — /dev/log is the UNIX socket created by logd.
 // openlog() + LOG_CONS provides a console fallback, but messages are lost
@@ -30,9 +31,6 @@ fn syslog_ready() -> bool {
 
 macro_rules! log_err {
     ($($arg:tt)*) => (log(LOG_ERR, &format!($($arg)*)))
-}
-macro_rules! log_warn {
-    ($($arg:tt)*) => (log(LOG_WARNING, &format!($($arg)*)))
 }
 macro_rules! log_info {
     ($($arg:tt)*) => (log(LOG_INFO, &format!($($arg)*)))
@@ -78,11 +76,13 @@ const RNDADDENTROPY: i32 = (1i32 << 30) | (8 << 16) | (0x52 << 8) | 0x03;
 
 /// Entropy injected per write: 384 bits (48 bytes).
 const ENTROPY_BYTES: usize = 48;
+const ENTROPY_WRITE_ATTEMPTS: usize = 10;
 
 /// Mirrors the kernel's struct rand_pool_info with a fixed 48-byte payload.
 /// The kernel reads buf_size bytes starting at buf[0], so this layout is
 /// equivalent to declaring `__u32 buf[]` with 48 bytes allocated after it.
 #[repr(C)]
+#[derive(Zeroize)]
 struct RandPoolInfo {
     entropy_count: i32, // credited entropy in bits
     buf_size: i32,      // payload size in bytes
@@ -93,41 +93,127 @@ struct RandPoolInfo {
 // Entropy injection
 // ---------------------------------------------------------------------------
 
-/// Read up to 384 bits from jitterentropy and inject into /dev/random via RNDADDENTROPY.
+/// Read entropy and inject it through RNDADDENTROPY. Return an error on a read
+/// failure or after all write attempts fail.
 ///
 /// Credits only the bytes actually returned by jent_read_entropy — a short read
 /// is valid under health-test constraints, and over-crediting would mislead the
 /// kernel's entropy accounting.
-///
-/// # Safety
-/// `ec` must be a valid, non-null entropy collector pointer.
-/// `fd` must be an open file descriptor to /dev/random.
-unsafe fn inject_entropy(ec: *mut jent_ffi::RandData, fd: i32) -> Result<(), String> {
-    let mut buf = [0u8; ENTROPY_BYTES];
+fn inject_entropy(collector: &mut EntropyCollector, fd: &OwnedFd) -> Result<(), String> {
+    inject_entropy_with(
+        |buf| collector.read(buf),
+        |pool| {
+            let ret = unsafe {
+                ioctl(
+                    fd.as_raw_fd(),
+                    RNDADDENTROPY as _,
+                    pool as *const RandPoolInfo,
+                )
+            };
+            if ret < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        },
+        thread::sleep,
+    )
+}
 
-    let ret = jent_ffi::jent_read_entropy(ec, buf.as_mut_ptr() as *mut libc::c_char, ENTROPY_BYTES);
+fn inject_entropy_with(
+    read: impl FnOnce(&mut [u8]) -> isize,
+    mut write: impl FnMut(&RandPoolInfo) -> io::Result<()>,
+    mut wait: impl FnMut(Duration),
+) -> Result<(), String> {
+    // Read into the ioctl payload so a single drop wipes all sampled bytes,
+    // including any partial output from a failed read.
+    let mut pool = Zeroizing::new(RandPoolInfo {
+        entropy_count: 0,
+        buf_size: 0,
+        buf: [0; ENTROPY_BYTES],
+    });
+    let ret = read(&mut pool.buf);
     if ret < 0 {
         return Err(format!("jent_read_entropy returned {}", ret));
     }
 
     // Credit only what was actually written — ret may be less than ENTROPY_BYTES.
-    let actual = ret as usize;
-    let mut rpi = RandPoolInfo {
-        entropy_count: (actual * 8) as i32,
-        buf_size: actual as i32,
-        buf,
-    };
+    pool.entropy_count = (ret * 8) as i32;
+    pool.buf_size = ret as i32;
 
-    let ret = ioctl(fd, RNDADDENTROPY as _, &rpi as *const RandPoolInfo);
-    rpi.buf.zeroize();
-    if ret < 0 {
-        return Err(format!(
-            "RNDADDENTROPY ioctl failed: {}",
-            io::Error::last_os_error()
-        ));
+    for _ in 1..ENTROPY_WRITE_ATTEMPTS {
+        if write(&pool).is_ok() {
+            return Ok(());
+        }
+        wait(Duration::from_secs(1));
     }
+    write(&pool).map_err(|e| {
+        format!("RNDADDENTROPY ioctl failed after {ENTROPY_WRITE_ATTEMPTS} attempts: {e}")
+    })
+}
 
-    Ok(())
+#[test]
+fn entropy_read_failure_skips_the_ioctl() {
+    let result = inject_entropy_with(
+        |buf| {
+            buf[..2].copy_from_slice(&[1, 2]);
+            -3
+        },
+        |_| panic!("failed entropy read must never reach the kernel"),
+        |_| panic!("failed entropy read must never wait for a retry"),
+    );
+    assert_eq!(result.unwrap_err(), "jent_read_entropy returned -3");
+}
+
+#[test]
+fn entropy_write_reuses_the_sample_until_success() {
+    for success_at in [1, 3, 10] {
+        let sample_ptr = std::cell::Cell::new(std::ptr::null());
+        let mut attempts = 0;
+        let mut waits = Vec::new();
+        let result = inject_entropy_with(
+            |buf| {
+                sample_ptr.set(buf.as_ptr());
+                buf[..2].copy_from_slice(&[1, 2]);
+                2
+            },
+            |pool| {
+                assert_eq!(pool.buf.as_ptr(), sample_ptr.get());
+                assert_eq!(pool.entropy_count, 16);
+                assert_eq!(pool.buf_size, 2);
+                assert_eq!(&pool.buf[..2], &[1, 2]);
+                attempts += 1;
+                if attempts == success_at {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("try again"))
+                }
+            },
+            |duration| waits.push(duration),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(attempts, success_at);
+        assert_eq!(waits, vec![Duration::from_secs(1); success_at - 1]);
+    }
+}
+
+#[test]
+fn entropy_write_stops_after_ten_failures() {
+    let mut attempts = 0;
+    let mut waits = Vec::new();
+    let result = inject_entropy_with(
+        |_| ENTROPY_BYTES as isize,
+        |_| {
+            attempts += 1;
+            Err(io::Error::other(format!("write {attempts} failed")))
+        },
+        |duration| waits.push(duration),
+    );
+    assert_eq!(attempts, 10);
+    assert_eq!(waits, vec![Duration::from_secs(1); 9]);
+    assert_eq!(
+        result.unwrap_err(),
+        "RNDADDENTROPY ioctl failed after 10 attempts: write 10 failed"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -143,8 +229,6 @@ fn drop_caps() -> Result<(), String> {
 fn drop_caps() -> Result<(), String> {
     const CAP_VERSION_3: u32 = 0x20080522;
     const CAP_SYS_ADMIN: u32 = 21;
-    const PR_SET_NO_NEW_PRIVS: libc::c_int = 36;
-    const SYS_CAPSET: libc::c_int = 90;
 
     #[repr(C)]
     struct CapHeader {
@@ -178,20 +262,15 @@ fn drop_caps() -> Result<(), String> {
         },
     ];
 
-    let ret = unsafe {
-        libc::syscall(
-            SYS_CAPSET as libc::c_long,
-            &header as *const CapHeader as *const libc::c_void,
-            data.as_ptr() as *const libc::c_void,
-        )
-    };
+    let ret =
+        unsafe { libc::syscall(libc::SYS_capset, &header as *const CapHeader, data.as_ptr()) };
     if ret < 0 {
         return Err(format!("capset failed: {}", io::Error::last_os_error()));
     }
 
     let ret = unsafe {
         libc::prctl(
-            PR_SET_NO_NEW_PRIVS as libc::c_int,
+            libc::PR_SET_NO_NEW_PRIVS,
             1 as libc::c_ulong,
             0 as libc::c_ulong,
             0 as libc::c_ulong,
@@ -206,6 +285,28 @@ fn drop_caps() -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires CAP_SYS_ADMIN in the test process"]
+fn drop_caps_sets_linux_thread_security_state() {
+    drop_caps().expect("apply the daemon's privilege restrictions");
+
+    // Linux applies these changes to the calling test thread.
+    let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+    for (field, expected) in [
+        ("CapEff:", "0000000000200000"),
+        ("CapPrm:", "0000000000200000"),
+        ("CapInh:", "0000000000000000"),
+        ("NoNewPrivs:", "1"),
+    ] {
+        let actual = status
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .unwrap();
+        assert_eq!(actual.trim(), expected, "{field}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -296,6 +397,12 @@ fn collector_flags_enable_fips_and_ntg1_with_hardware_timer() {
 // Main
 // ---------------------------------------------------------------------------
 
+#[test]
+fn startup_returns_integrity_errors_to_main() {
+    let error = run().unwrap_err();
+    assert!(error.starts_with("integrity check failed: "), "{error}");
+}
+
 fn main() {
     // Set up syslog before any logging.
     // LOG_PID includes PID in each message; LOG_CONS routes to console on failure.
@@ -305,6 +412,13 @@ fn main() {
         openlog(ident.as_ptr(), LOG_CONS | LOG_PID, LOG_DAEMON);
     }
 
+    if let Err(error) = run() {
+        log_err!("{error} — aborting");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
     const VERSION: &str = env!("JENT_RNGRD_VERSION");
     const RELEASE: &str = env!("JENT_RNGRD_RELEASE");
     const JENT_LIB_VER: &str = env!("JENT_LIB_VERSION");
@@ -320,16 +434,14 @@ fn main() {
     // SHA-3 known-answer test — must pass before any use
     let ret = unsafe { jent_ffi::jent_sha3_tester() };
     if ret != 0 {
-        log_err!("jent_sha3_tester failed: {} — aborting", ret);
-        std::process::exit(1);
+        return Err(format!("jent_sha3_tester failed: {ret}"));
     }
     log_info!("jent_sha3_tester passed");
 
     // HMAC-SHA3-512 known-answer test — must pass before any use
     let ret = hmac_selftest();
     if ret != 0 {
-        log_err!("hmac_sha3_512 selftest failed: {} — aborting", ret);
-        std::process::exit(1);
+        return Err(format!("hmac_sha3_512 selftest failed: {ret}"));
     }
     log_info!("hmac_sha3_512 selftest passed");
 
@@ -337,62 +449,37 @@ fn main() {
     // tampered with. Computes HMAC-SHA3-512 over the executable load segments
     // with the same exclusions as the build-time patcher and compares
     // it against the digest embedded during the post-build patching step.
-    if let Err(e) = integrity::check_integrity(&INTEGRITY_BLOCK) {
-        log_err!("integrity check failed: {} — aborting", e);
-        std::process::exit(1);
-    }
+    integrity::check_integrity(&INTEGRITY_BLOCK)
+        .map_err(|e| format!("integrity check failed: {e}"))?;
     log_info!("integrity check passed");
 
     // jitterentropy self-test — must pass before any use
     let ret = unsafe { jent_ffi::jent_entropy_init_ex(jent_ffi::JENT_MIN_OSR, COLLECTOR_FLAGS) };
     if ret != 0 {
-        log_err!("jent_entropy_init_ex failed: {} — aborting", ret);
-        std::process::exit(1);
+        return Err(format!("jent_entropy_init_ex failed: {ret}"));
     }
     log_info!("jent_entropy_init_ex self-test passed (FIPS and NTG.1)");
 
-    let ec =
-        unsafe { jent_ffi::jent_entropy_collector_alloc(jent_ffi::JENT_MIN_OSR, COLLECTOR_FLAGS) };
-    if ec.is_null() {
-        log_err!("jent_entropy_collector_alloc failed — aborting");
-        std::process::exit(1);
-    }
+    let mut collector = unsafe { EntropyCollector::new(jent_ffi::JENT_MIN_OSR, COLLECTOR_FLAGS) }
+        .ok_or("jent_entropy_collector_alloc failed")?;
 
     // Open /dev/random for entropy injection
-    let path = b"/dev/random\0";
-    let fd = unsafe { open(path.as_ptr() as *const libc::c_char, O_WRONLY) };
-    if fd < 0 {
-        log_err!("cannot open /dev/random: {}", io::Error::last_os_error());
-        unsafe { jent_ffi::jent_entropy_collector_free(ec) };
-        std::process::exit(1);
-    }
+    let fd: OwnedFd = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/random")
+        .map_err(|e| format!("cannot open /dev/random: {e}"))?
+        .into();
 
     // Drop all capabilities except CAP_SYS_ADMIN (needed for RNDADDENTROPY).
     // Done after the fd is open so we retain the ability to ioctl but shed
     // everything else (CAP_NET_ADMIN, CAP_SYS_RAWIO, etc.).
-    if let Err(e) = drop_caps() {
-        log_err!("capability drop failed: {} — aborting", e);
-        unsafe {
-            close(fd);
-            jent_ffi::jent_entropy_collector_free(ec);
-        }
-        std::process::exit(1);
-    }
+    drop_caps().map_err(|e| format!("capability drop failed: {e}"))?;
     log_info!("capabilities restricted to CAP_SYS_ADMIN");
 
     // Initial seed — written before the daemon enters its sleep loop so that
     // /dev/random is unblocked as early as possible in the boot cycle.
-    match unsafe { inject_entropy(ec, fd) } {
-        Ok(()) => log_info!("injected initial 384 bits into /dev/random"),
-        Err(e) => {
-            log_err!("initial seed failed: {} — aborting", e);
-            unsafe {
-                close(fd);
-                jent_ffi::jent_entropy_collector_free(ec);
-            }
-            std::process::exit(1);
-        }
-    }
+    inject_entropy(&mut collector, &fd).map_err(|e| format!("initial seed failed: {e}"))?;
+    log_info!("injected initial 384 bits into /dev/random");
 
     // logd starts at START=13 — later than us.  Wait for /dev/log to appear
     // so buffered early-boot messages get flushed to syslog before the long
@@ -408,10 +495,7 @@ fn main() {
     // Periodic reseed loop
     loop {
         thread::sleep(Duration::from_secs(RESEED_INTERVAL_SECS));
-        match unsafe { inject_entropy(ec, fd) } {
-            Ok(()) => log_info!("reseeded /dev/random (384 bits)"),
-            // Don't exit on periodic reseed failure — log and retry next interval
-            Err(e) => log_warn!("reseed failed: {}", e),
-        }
+        inject_entropy(&mut collector, &fd).map_err(|e| format!("reseed failed: {e}"))?;
+        log_info!("reseeded /dev/random (384 bits)");
     }
 }

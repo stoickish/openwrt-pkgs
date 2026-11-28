@@ -12,9 +12,9 @@ out section-header pointer fields that live inside the first LOAD segment.
 """
 
 import hmac
+from dataclasses import dataclass
 import struct
 import sys
-from typing import Union
 
 INTEGRITY_TAG = b"JENTRNG_INTG_V2\0"
 PLACEHOLDER_BYTE = 0xEE
@@ -22,128 +22,132 @@ MAC_SIZE = 64
 KEY_SIZE = MAC_SIZE
 
 EI_MAGIC = b"\x7fELF"
-EI_CLASS = 4
-EI_DATA = 5
-
 PT_LOAD = 1
 PF_X = 1
+PF_R = 4
 
 INTEGRITY_BLOCK_SIZE = len(INTEGRITY_TAG) + KEY_SIZE + MAC_SIZE
 
 
-def read_u16(data: Union[bytes, bytearray], offset: int, le: bool) -> int:
-    fmt = "<H" if le else ">H"
-    return struct.unpack_from(fmt, data, offset)[0]
+@dataclass
+class ElfLayout:
+    record_offset: int
+    hash_ranges: list[tuple[int, int]]
+    ehsize: int
+    phnum: int
 
 
-def read_u32(data: Union[bytes, bytearray], offset: int, le: bool) -> int:
-    fmt = "<I" if le else ">I"
-    return struct.unpack_from(fmt, data, offset)[0]
+def find_record(data: bytes, loads: list[tuple[int, int, int]]) -> int:
+    def readable(start: int, end: int) -> bool:
+        return any(
+            flags & PF_R and load_start <= start and end <= load_end
+            for load_start, load_end, flags in loads
+        )
 
-
-def read_u64(data: Union[bytes, bytearray], offset: int, le: bool) -> int:
-    fmt = "<Q" if le else ">Q"
-    return struct.unpack_from(fmt, data, offset)[0]
-
-
-class ElfInfo:
-    def __init__(self, data: Union[bytes, bytearray]):
-        if len(data) < 64:
-            raise ValueError("ELF file too small")
-        if data[:4] != EI_MAGIC:
-            raise ValueError("not an ELF file")
-
-        self.is_64 = data[EI_CLASS] == 2
-        self.le = data[EI_DATA] == 1
-
-        if self.is_64:
-            self.phoff = read_u64(data, 32, self.le)
-            self.phentsize = read_u16(data, 54, self.le)
-            self.phnum = read_u16(data, 56, self.le)
-            self.ehsize = read_u16(data, 52, self.le)
-        else:
-            self.phoff = read_u32(data, 28, self.le)
-            self.phentsize = read_u16(data, 42, self.le)
-            self.phnum = read_u16(data, 44, self.le)
-            self.ehsize = read_u16(data, 40, self.le)
-
-
-def find_tag_offset(data: Union[bytes, bytearray]) -> int:
+    record_offset = None
     offset = data.find(INTEGRITY_TAG)
-    if offset == -1:
-        raise ValueError(f"integrity tag {INTEGRITY_TAG!r} not found in binary")
-    return offset
+    while offset != -1:
+        if readable(offset, offset + len(INTEGRITY_TAG)):
+            if record_offset is not None:
+                raise ValueError("multiple integrity tags in readable load segments")
+            record_offset = offset
+        offset = data.find(INTEGRITY_TAG, offset + 1)
+
+    if record_offset is None:
+        raise ValueError("integrity tag not found in readable load segments")
+    if not readable(record_offset, record_offset + INTEGRITY_BLOCK_SIZE):
+        raise ValueError("integrity record extends beyond its load segment")
+    return record_offset
 
 
-def collect_hash_ranges(
-    data: Union[bytes, bytearray], info: ElfInfo
-) -> list[tuple[int, int]]:
-    if info.phnum == 0 or info.phoff == 0:
-        raise ValueError("no program headers")
+def parse_elf_layout(data: bytes) -> ElfLayout:
+    if len(data) < 16:
+        raise ValueError("ELF file too small")
+    if data[:4] != EI_MAGIC:
+        raise ValueError("not an ELF file")
+    if data[4] not in (1, 2):
+        raise ValueError("unsupported ELF class")
+    if data[5] not in (1, 2):
+        raise ValueError("unsupported ELF byte order")
 
-    tag_off = find_tag_offset(data)
-    block_end = tag_off + INTEGRITY_BLOCK_SIZE
-    ehsize = info.ehsize
-    phdr_end = info.phoff + info.phnum * info.phentsize
+    endian = "<" if data[5] == 1 else ">"
+    is_64 = data[4] == 2
+    ehsize, phentsize = (64, 56) if is_64 else (52, 32)
+    if len(data) < ehsize:
+        raise ValueError("ELF file too small")
+    elf_type, version = struct.unpack_from(endian + "H2xI", data, 16)
+    if data[6] != 1 or version != 1:
+        raise ValueError("unsupported ELF version")
+    if elf_type not in (2, 3):
+        raise ValueError("unsupported ELF file type")
 
-    ranges = []
+    if is_64:
+        (phoff,) = struct.unpack_from(endian + "Q", data, 32)
+        ehsize_offset = 52
+    else:
+        (phoff,) = struct.unpack_from(endian + "I", data, 28)
+        ehsize_offset = 40
+    raw_ehsize, raw_phentsize, phnum = struct.unpack_from(
+        endian + "HHH", data, ehsize_offset
+    )
+    if raw_ehsize != ehsize:
+        raise ValueError("invalid ELF header size")
+    if raw_phentsize != phentsize:
+        raise ValueError("invalid program header size")
+    if phnum in (0, 0xFFFF):
+        raise ValueError("invalid program header count")
+    if phoff < ehsize:
+        raise ValueError("invalid program header offset")
+    phdr_end = phoff + phnum * phentsize
+    if phdr_end > len(data):
+        raise ValueError("program header table extends beyond file")
 
-    for idx in range(info.phnum):
-        off = info.phoff + idx * info.phentsize
-        if off + info.phentsize > len(data):
-            raise ValueError(f"program header entry {idx} extends beyond file")
-
-        p_type = read_u32(data, off, info.le)
+    loads = []
+    for idx in range(phnum):
+        entry = phoff + idx * phentsize
+        (p_type,) = struct.unpack_from(endian + "I", data, entry)
         if p_type != PT_LOAD:
             continue
-
-        if info.is_64:
-            p_flags = read_u32(data, off + 4, info.le)
-            p_offset = read_u64(data, off + 8, info.le)
-            p_filesz = read_u64(data, off + 32, info.le)
+        if is_64:
+            flags, offset, filesz, memsz = struct.unpack_from(
+                endian + "IQ16xQQ", data, entry + 4
+            )
         else:
-            p_flags = read_u32(data, off + 24, info.le)
-            p_offset = read_u32(data, off + 4, info.le)
-            p_filesz = read_u32(data, off + 16, info.le)
-
-        if not (p_flags & PF_X):
+            offset, filesz, memsz, flags = struct.unpack_from(
+                endian + "I8xIII", data, entry + 4
+            )
+        if filesz > memsz:
+            raise ValueError(f"load segment {idx} file size exceeds memory size")
+        if filesz == 0:
             continue
+        end = offset + filesz
+        if end > len(data):
+            raise ValueError(f"load segment {idx} extends beyond file")
+        loads.append((offset, end, flags))
 
-        if p_filesz == 0:
+    record_offset = find_record(data, loads)
+    record_end = record_offset + INTEGRITY_BLOCK_SIZE
+    if record_offset < ehsize or (record_offset < phdr_end and record_end > phoff):
+        raise ValueError("integrity record overlaps ELF metadata")
+    exclusions = sorted(((0, ehsize), (phoff, phdr_end), (record_offset, record_end)))
+
+    ranges = []
+    for load_start, load_end, flags in loads:
+        if not flags & PF_X:
             continue
-        if p_offset + p_filesz > len(data):
-            raise ValueError(f"executable load segment {idx} extends beyond file")
-
-        seg_start = p_offset
-        seg_end = p_offset + p_filesz
-
-        cuts = []
-
-        if block_end > seg_start and tag_off < seg_end:
-            cuts.append((max(tag_off, seg_start), min(block_end, seg_end)))
-
-        if ehsize > seg_start and 0 < seg_end:
-            cuts.append((max(0, seg_start), min(ehsize, seg_end)))
-
-        phdr_off = info.phoff
-        if phdr_end > seg_start and phdr_off < seg_end:
-            cuts.append((max(phdr_off, seg_start), min(phdr_end, seg_end)))
-
-        cuts.sort()
-
-        pos = seg_start
-        for c_start, c_end in cuts:
-            if c_start > pos:
-                ranges.append((pos, c_start - pos))
-            pos = max(pos, c_end)
-        if pos < seg_end:
-            ranges.append((pos, seg_end - pos))
-
+        pos = load_start
+        for cut_start, cut_end in exclusions:
+            start, end = max(cut_start, load_start), min(cut_end, load_end)
+            if start < end:
+                if pos < start:
+                    ranges.append((pos, start - pos))
+                pos = max(pos, end)
+        if pos < load_end:
+            ranges.append((pos, load_end - pos))
     if not ranges:
         raise ValueError("no hashable data in executable load segments")
-
-    ranges.sort(key=lambda r: r[0])
-    return ranges
+    ranges.sort(key=lambda item: item[0])
+    return ElfLayout(record_offset, ranges, ehsize, phnum)
 
 
 def main():
@@ -153,41 +157,33 @@ def main():
 
     binary_path = sys.argv[1]
 
-    with open(binary_path, "rb") as f:
-        data = bytearray(f.read())
+    with open(binary_path, "r+b") as f:
+        data = f.read()
+        layout = parse_elf_layout(data)
+        tag_off = layout.record_offset
+        key_off = tag_off + len(INTEGRITY_TAG)
+        hmac_off = key_off + KEY_SIZE
+        block_end = hmac_off + MAC_SIZE
+        key = data[key_off:hmac_off]
 
-    info = ElfInfo(data)
-    ranges = collect_hash_ranges(data, info)
+        if data[hmac_off:block_end] != bytes([PLACEHOLDER_BYTE]) * MAC_SIZE:
+            print(
+                "WARNING: HMAC slot already contains non-placeholder data; re-patching",
+                file=sys.stderr,
+            )
 
-    tag_off = find_tag_offset(data)
-    key_off = tag_off + len(INTEGRITY_TAG)
-    hmac_off = key_off + KEY_SIZE
-    block_end = hmac_off + MAC_SIZE
-    if block_end > len(data):
-        raise ValueError("integrity block extends beyond file")
+        digest = hmac.new(key, digestmod="sha3_512")
+        view = memoryview(data)
+        for offset, size in layout.hash_ranges:
+            digest.update(view[offset : offset + size])
+        mac = digest.digest()
 
-    key = bytes(data[key_off:hmac_off])
-
-    placeholder = data[hmac_off:block_end]
-    expected_placeholder = bytes([PLACEHOLDER_BYTE]) * MAC_SIZE
-    if placeholder != expected_placeholder:
-        print(
-            "WARNING: HMAC slot already contains non-placeholder data; re-patching",
-            file=sys.stderr,
-        )
-
-    code_data = b"".join(data[offset : offset + size] for offset, size in ranges)
-
-    mac = hmac.new(key, code_data, "sha3_512").digest()
-
-    data[hmac_off:block_end] = mac
-
-    with open(binary_path, "wb") as f:
-        f.write(data)
+        f.seek(hmac_off)
+        f.write(mac)
 
     print(f"Patched integrity HMAC in {binary_path}")
-    print(f"  ehsize={info.ehsize}  phnum={info.phnum}")
-    for offset, size in ranges:
+    print(f"  ehsize={layout.ehsize}  phnum={layout.phnum}")
+    for offset, size in layout.hash_ranges:
         print(f"  hashed range  offset=0x{offset:08x}  size={size}")
     print(f"  tag at offset 0x{tag_off:08x}")
     print(f"  block excluded: 0x{tag_off:08x}..0x{tag_off + INTEGRITY_BLOCK_SIZE:08x}")
@@ -195,4 +191,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError) as error:
+        sys.exit(f"patch-integrity: {error}")

@@ -3,6 +3,7 @@
 //! Only the symbols required by this daemon are declared.
 
 use libc::{c_char, c_int, c_uint, size_t, ssize_t};
+use std::ptr::NonNull;
 use zeroize::Zeroize;
 
 /// Default minimum oversampling rate in jitterentropy-library 3.7.0.
@@ -25,9 +26,32 @@ pub const SHA3_512_BLOCK_SIZE: usize = (1600 - 2 * 512) / 8;
 
 /// Opaque entropy collector handle returned by jent_entropy_collector_alloc().
 #[repr(C)]
-pub struct RandData {
+struct RandData {
     _data: [u8; 0],
     _marker: core::marker::PhantomData<(*mut u8, core::marker::PhantomPinned)>,
+}
+
+pub struct EntropyCollector(NonNull<RandData>);
+
+impl EntropyCollector {
+    /// # Safety
+    /// The startup self-test must have succeeded. Collector allocation may
+    /// reinitialize jitterentropy, so no other thread may use it concurrently.
+    pub unsafe fn new(osr: c_uint, flags: c_uint) -> Option<Self> {
+        let ptr = jent_entropy_collector_alloc(osr, flags);
+        NonNull::new(ptr).map(Self)
+    }
+
+    /// Return the number of bytes written or a negative library error code.
+    pub fn read(&mut self, buf: &mut [u8]) -> ssize_t {
+        unsafe { jent_read_entropy(self.0.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) }
+    }
+}
+
+impl Drop for EntropyCollector {
+    fn drop(&mut self) {
+        unsafe { jent_entropy_collector_free(self.0.as_ptr()) };
+    }
 }
 
 /// SHA-3 hash context, matching `struct jent_sha_ctx` from jitterentropy-sha3.h.
@@ -86,10 +110,10 @@ extern "C" {
     /// - `flags`: bitfield; use JENT_FORCE_FIPS for SP800-90B compliance
     ///
     /// Returns NULL on failure.
-    pub fn jent_entropy_collector_alloc(osr: c_uint, flags: c_uint) -> *mut RandData;
+    fn jent_entropy_collector_alloc(osr: c_uint, flags: c_uint) -> *mut RandData;
 
     /// Free an entropy collector.
-    pub fn jent_entropy_collector_free(ec: *mut RandData);
+    fn jent_entropy_collector_free(ec: *mut RandData);
 
     /// Read `len` bytes of entropy into `data`.
     ///
@@ -97,7 +121,7 @@ extern "C" {
     /// because _safe allows H_submitter to change, violating SP800-90B.
     ///
     /// Returns number of bytes written on success, negative error code on failure.
-    pub fn jent_read_entropy(ec: *mut RandData, data: *mut c_char, len: size_t) -> ssize_t;
+    fn jent_read_entropy(ec: *mut RandData, data: *mut c_char, len: size_t) -> ssize_t;
 
     /// Initialize a SHA3-256 hash context.
     pub fn jent_sha3_256_init(ctx: *mut Sha3Ctx);
