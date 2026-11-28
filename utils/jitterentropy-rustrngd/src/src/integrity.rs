@@ -1,15 +1,16 @@
 use crate::hmac;
+use crate::jent_ffi::SHA3_512_DIGEST_SIZE;
 use std::mem;
 use zeroize::Zeroize;
 
-pub const INTEGRITY_TAG: [u8; 16] = *b"JENTRNG_INTG_TAG";
+pub const INTEGRITY_TAG: [u8; 16] = *b"JENTRNG_INTG_V2\0";
 pub const PLACEHOLDER_BYTE: u8 = 0xEE;
 
 #[repr(C)]
 pub struct IntegrityBlock {
     pub tag: [u8; 16],
-    pub key: [u8; 32],
-    pub hmac: [u8; 32],
+    pub key: [u8; SHA3_512_DIGEST_SIZE],
+    pub hmac: [u8; SHA3_512_DIGEST_SIZE],
 }
 
 const EI_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
@@ -215,7 +216,7 @@ fn err_msg(msg: &str) -> String {
 }
 
 pub fn check_integrity(block: &IntegrityBlock) -> Result<(), String> {
-    let placeholder: [u8; 32] = [PLACEHOLDER_BYTE; 32];
+    let placeholder = [PLACEHOLDER_BYTE; SHA3_512_DIGEST_SIZE];
     if block.hmac == placeholder {
         return Err(err_msg(
             "integrity placeholder not patched — build incomplete",
@@ -230,7 +231,7 @@ pub fn check_integrity(block: &IntegrityBlock) -> Result<(), String> {
         .iter()
         .flat_map(|&(off, size)| exe_data[off..off + size].iter().copied())
         .collect();
-    let mut computed = hmac::hmac_sha3_256(&block.key, &code_data);
+    let mut computed = hmac::hmac_sha3_512(&block.key, &code_data);
 
     if block.hmac == computed {
         computed.zeroize();

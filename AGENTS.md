@@ -66,7 +66,7 @@ Rust daemon replacing `urngd`. Requires OpenWrt 23.05+ (for `rust-package.mk` an
 1. `Build/Prepare` copies `src/` to `PKG_BUILD_DIR` and unpacks `jitterentropy-library-<ver>.tar.gz` from `DL_DIR` into `PKG_BUILD_DIR/jitterentropy-library/`
 2. `build.rs` clears `TARGET_CFLAGS` and `CFLAGS` (to exclude all OpenWrt compiler flags), parses CFLAGS from `jitterentropy-library/Makefile`, then compiles the C sources into a static lib via the `cc` crate
 3. Cargo links the static lib and produces the binary, installing it to `PKG_INSTALL_DIR`
-4. `scripts/patch-integrity.py` runs post-build: finds the `JENTRNG_INTG_TAG` in the binary, reads the embedded 32-byte HMAC key, computes HMAC-SHA3-256 over all `SHF_EXECINSTR` sections (`.init`, `.text`, `.fini`; excluding `.plt*`), and patches the 32-byte placeholder with the digest
+4. `scripts/patch-integrity.py` runs post-build. It locates the `JENTRNG_INTG_V2` record, reads the embedded 64-byte key, and writes the 64-byte HMAC-SHA3-512 digest. The patcher and runtime checker hash executable `PT_LOAD` segments, excluding the ELF header, program headers, and integrity record. The daemon reuses jitterentropy's SHA-3 functions with a 72-byte rate for SHA3-512.
 
 **Critical constraints:**
 - All OpenWrt `TARGET_CFLAGS`/`CFLAGS` are discarded — cc-rs appends environment flags *after* programmatic flags, which would override mandatory settings like `-O0`. There is no OpenWrt built-in way to opt a single package out, so the env vars are cleared in `build.rs`.
@@ -76,7 +76,9 @@ Rust daemon replacing `urngd`. Requires OpenWrt 23.05+ (for `rust-package.mk` an
 
 **jitterentropy-library version:** Declared as `JENT_LIB_VERSION` in the Makefile. After changing the version, update `JENT_LIB_HASH` with the actual SHA-256 of the downloaded tarball.
 
-**FFI surface** (`src/src/jent_ffi.rs`): declares `jent_entropy_init`, `jent_entropy_collector_alloc`, `jent_entropy_collector_free`, `jent_read_entropy` (entropy), plus `jent_sha3_tester`, `jent_sha3_256_init`, `jent_sha3_update`, `jent_sha3_final` (SHA-3), and the `Sha3Ctx` struct with constants `JENT_SHA3_256_SIZE_DIGEST`, `JENT_SHA3_256_SIZE_BLOCK`. SP800-90B compliance requires `jent_read_entropy` (not `_safe`) and the `JENT_FORCE_FIPS` flag.
+**FFI surface** (`src/src/jent_ffi.rs`): declares `jent_entropy_init_ex`, `jent_entropy_collector_alloc`, `jent_entropy_collector_free`, `jent_read_entropy` (entropy), plus `jent_sha3_tester`, `jent_sha3_256_init`, `jent_sha3_update`, and `jent_sha3_final` (SHA-3). `Sha3Ctx::sha3_512` sets the SHA3-512 parameters after the C initializer resets the state.
+
+**Collector modes:** Both `jent_entropy_init_ex` and `jent_entropy_collector_alloc` use `JENT_MIN_OSR` and the same flags: `JENT_FORCE_FIPS`, `JENT_NTG1`, and `JENT_DISABLE_INTERNAL_TIMER`. NTG.1 requires a suitable hardware timer. The explicit timer flag also prevents the startup self-test from trying the internal timer. The daemon reads through `jent_read_entropy` for SP800-90B operation.
 
 **Reseed interval:** 512 seconds (fixed). Chosen because the `/dev/random` output drain is at most 256 bits/s and 384 bits/s injection rate means `384/256 × 512 = 768` seconds of safety margin — the kernel could run uninterrupted for ~768 seconds before depleting our entropy contribution.
 

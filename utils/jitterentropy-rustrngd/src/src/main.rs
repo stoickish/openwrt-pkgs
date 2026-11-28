@@ -228,13 +228,15 @@ static INTEGRITY_BLOCK: integrity::IntegrityBlock = integrity::IntegrityBlock {
     key: [
         0x9A, 0x2F, 0xD7, 0x14, 0x8B, 0x63, 0xE1, 0x55, 0xC4, 0x0D, 0x7A, 0xB9, 0xFE, 0x32, 0x85,
         0x41, 0x6E, 0x90, 0xAC, 0xD3, 0x27, 0x5B, 0x68, 0xF1, 0x4F, 0x82, 0xB6, 0xED, 0x19, 0x7C,
-        0x53, 0xA8,
+        0x53, 0xA8, 0x04, 0xFB, 0x96, 0xAD, 0xC1, 0x5A, 0x45, 0x83, 0x3C, 0x96, 0x8C, 0x84, 0x72,
+        0x2A, 0xF6, 0x80, 0xE9, 0xFF, 0xCA, 0x64, 0x3D, 0x3A, 0x0D, 0x15, 0x05, 0xA8, 0x6B, 0x59,
+        0x80, 0xC7, 0x18, 0x63,
     ],
-    hmac: [integrity::PLACEHOLDER_BYTE; 32],
+    hmac: [integrity::PLACEHOLDER_BYTE; jent_ffi::SHA3_512_DIGEST_SIZE],
 };
 
 // ---------------------------------------------------------------------------
-// HMAC-SHA3-256 self-test
+// HMAC-SHA3-512 self-test
 // ---------------------------------------------------------------------------
 
 fn hex_decode(s: &str) -> Vec<u8> {
@@ -244,35 +246,50 @@ fn hex_decode(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// NIST ACVP HMAC-SHA3-256 known-answer test (tcId=1, full 32-byte digest).
+/// NIST ACVP HMAC-SHA3-512-2.0 known-answer test (tcId=70).
 ///
-/// The NIST test vector specifies a 136-bit truncated MAC. The full 32-byte
-/// HMAC-SHA3-256 digest was independently verified against Python's `hmac`
-/// module (hashlib). The truncated prefix matches the published expected
-/// value ("D8A4836A30912D8DD85742C801366ABD43"), confirming correctness.
+/// Python's hmac module supplies the full 64-byte expected digest. Its
+/// first 20 bytes match the MAC published in expectedResults.json.
 ///
 /// Returns 0 on success, 1 on failure.
 fn hmac_selftest() -> i32 {
     let key = hex_decode(
-        "433C7B95F1A8BA9AB1BE972A8BFB042A37EF7EB0E6FCEB0994563A10\
-         CC56A5C90D9C07122E9FCA4FC78A8E880603FE941E046C710FED564A\
-         4EAA34BBF8812440469D2E8990222EA3618E9D3D4739B3C9113392F1\
-         97EB663B2697345D422BDE65C8D6C1B9CC10C8B1F6035D75287CE282\
-         0777E7D6E7EC160856FB9959D324A6BE03C6BA2ABCBB40F90A7ADEADF4",
+        "9C745624C31C6F2D4B4EAF91ADD6F54E4099D58E6EF53191C0A0ECED92C33F79\
+         FEC7D5948A7301188D2E97DEE7341194779EEE4F21C1C37108E197C535FC5BE3\
+         2C96C5BF6B6CEC2FE8F65032673972576521EAEEA76C10C487",
     );
-    let msg = hex_decode("DFBA");
+    let msg = hex_decode(
+        "DE16334C49EF1BD894D70BA6B31EDD55E29DD51AF15BD9706DA9A1581C3C2F6B\
+         42158A2CCB7259BD3A9CDDD07E6577F1CA6D19FE9E3C326843FEBFA2AD567471\
+         A7890B2B0FA8C3FB",
+    );
     let expected = hex_decode(
-        "D8A4836A30912D8DD85742C801366ABD43\
-         FF74266C17AB8BCECE00C2F5650530",
+        "3ED37C963D1C578177BDCDEB53CC3912B4BDC8C4982853675FBE16DAC7ED733D\
+         F8EF436D3B73143593B6CCBFA5115A3930BF07E8F9B4925DB7802DE5F6694BFF",
     );
 
-    let mac = hmac::hmac_sha3_256(&key, &msg);
+    let mac = hmac::hmac_sha3_512(&key, &msg);
 
     if mac != expected[..] {
         return 1;
     }
 
     0
+}
+
+#[test]
+fn hmac_sha3_512_known_answer() {
+    assert_eq!(hmac_selftest(), 0);
+}
+
+// Set the timer restriction explicitly so init_ex cannot try the internal timer.
+const COLLECTOR_FLAGS: libc::c_uint =
+    jent_ffi::JENT_FORCE_FIPS | jent_ffi::JENT_NTG1 | jent_ffi::JENT_DISABLE_INTERNAL_TIMER;
+
+#[test]
+fn collector_flags_enable_fips_and_ntg1_with_hardware_timer() {
+    // Bits 4, 5, and 6 in jitterentropy 3.7.0 select these three options.
+    assert_eq!(COLLECTOR_FLAGS, 0x70);
 }
 
 // ---------------------------------------------------------------------------
@@ -308,16 +325,17 @@ fn main() {
     }
     log_info!("jent_sha3_tester passed");
 
-    // HMAC-SHA3-256 known-answer test — must pass before any use
+    // HMAC-SHA3-512 known-answer test — must pass before any use
     let ret = hmac_selftest();
     if ret != 0 {
-        log_err!("hmac_sha3_256 selftest failed: {} — aborting", ret);
+        log_err!("hmac_sha3_512 selftest failed: {} — aborting", ret);
         std::process::exit(1);
     }
-    log_info!("hmac_sha3_256 selftest passed");
+    log_info!("hmac_sha3_512 selftest passed");
 
     // Integrity check — verify the binary was properly built and has not been
-    // tampered with.  Computes HMAC-SHA3-256 over the .text section and compares
+    // tampered with. Computes HMAC-SHA3-512 over the executable load segments
+    // with the same exclusions as the build-time patcher and compares
     // it against the digest embedded during the post-build patching step.
     if let Err(e) = integrity::check_integrity(&INTEGRITY_BLOCK) {
         log_err!("integrity check failed: {} — aborting", e);
@@ -326,17 +344,15 @@ fn main() {
     log_info!("integrity check passed");
 
     // jitterentropy self-test — must pass before any use
-    let ret = unsafe { jent_ffi::jent_entropy_init() };
+    let ret = unsafe { jent_ffi::jent_entropy_init_ex(jent_ffi::JENT_MIN_OSR, COLLECTOR_FLAGS) };
     if ret != 0 {
-        log_err!("jent_entropy_init failed: {} — aborting", ret);
+        log_err!("jent_entropy_init_ex failed: {} — aborting", ret);
         std::process::exit(1);
     }
-    log_info!("jent_entropy_init self-test passed");
+    log_info!("jent_entropy_init_ex self-test passed (FIPS and NTG.1)");
 
-    // Allocate collector in SP800-90B / FIPS-140 compliant mode.
-    let ec = unsafe {
-        jent_ffi::jent_entropy_collector_alloc(jent_ffi::JENT_MIN_OSR, jent_ffi::JENT_FORCE_FIPS)
-    };
+    let ec =
+        unsafe { jent_ffi::jent_entropy_collector_alloc(jent_ffi::JENT_MIN_OSR, COLLECTOR_FLAGS) };
     if ec.is_null() {
         log_err!("jent_entropy_collector_alloc failed — aborting");
         std::process::exit(1);

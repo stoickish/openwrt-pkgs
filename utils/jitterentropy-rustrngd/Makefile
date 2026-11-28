@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=jitterentropy-rustrngd
 PKG_VERSION:=0.2.0
-PKG_RELEASE:=14
+PKG_RELEASE:=16
 
 PKG_LICENSE:=BSD-3-Clause
 PKG_MAINTAINER:=https://github.com/stoickish
@@ -39,8 +39,9 @@ endef
 
 define Package/jitterentropy-rustrngd/description
   Rust RNG daemon that feeds entropy into /dev/random using the jitterentropy
-  library as its source. Designed to replace urngd. Operates in SP800-90B /
-  FIPS-140 compliant mode. Injects 384 bits on startup, then reseeds every 512 seconds.
+  library as its source. Designed to replace urngd. Enables jitterentropy's
+  FIPS and BSI AIS 20/31 NTG.1 modes. Injects 384 bits on startup, then reseeds
+  every 512 seconds.
 endef
 
 define Build/Prepare
@@ -65,7 +66,7 @@ endef
 
 $(eval $(call RustBinPackage,jitterentropy-rustrngd))
 
-# Post-build: compute HMAC-SHA3-256 integrity digest over the .text section
+# Post-build: compute the HMAC-SHA3-512 digest over executable load segments
 # and patch it into the binary's integrity block.  Must run AFTER Build/Compile/Cargo
 # (which produces the binary at PKG_INSTALL_DIR) and BEFORE BuildPackage uses it.
 JENT_RNGRD_VERSION:=$(PKG_VERSION)

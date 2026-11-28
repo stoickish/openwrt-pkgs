@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Post-build script: patch the integrity HMAC into the jitterentropy-rustrngd binary.
 
-Finds the JENTRNG_INTG_TAG tag in the binary, reads the embedded 32-byte HMAC key,
-computes HMAC-SHA3-256 over all PT_LOAD segments with PF_X (executable) — excluding
-the ELF header and the integrity block itself — and overwrites the 32-byte placeholder
-with the computed digest.
+Finds the JENTRNG_INTG_V2 tag in the binary, reads the embedded 64-byte HMAC key,
+and computes HMAC-SHA3-512 over executable PT_LOAD segments. It excludes the
+ELF header, program headers, and integrity block, then writes the 64-byte MAC
+into the integrity block.
 
 Uses program headers (not section headers) so the runtime check works on
 stripped binaries.  Excludes the ELF header because APK packaging may zero
@@ -16,8 +16,10 @@ import struct
 import sys
 from typing import Union
 
-INTEGRITY_TAG = b"JENTRNG_INTG_TAG"
+INTEGRITY_TAG = b"JENTRNG_INTG_V2\0"
 PLACEHOLDER_BYTE = 0xEE
+MAC_SIZE = 64
+KEY_SIZE = MAC_SIZE
 
 EI_MAGIC = b"\x7fELF"
 EI_CLASS = 4
@@ -26,7 +28,7 @@ EI_DATA = 5
 PT_LOAD = 1
 PF_X = 1
 
-INTEGRITY_BLOCK_SIZE = 16 + 32 + 32
+INTEGRITY_BLOCK_SIZE = len(INTEGRITY_TAG) + KEY_SIZE + MAC_SIZE
 
 
 def read_u16(data: Union[bytes, bytearray], offset: int, le: bool) -> int:
@@ -158,13 +160,16 @@ def main():
     ranges = collect_hash_ranges(data, info)
 
     tag_off = find_tag_offset(data)
-    key_off = tag_off + 16
-    hmac_off = tag_off + 48
+    key_off = tag_off + len(INTEGRITY_TAG)
+    hmac_off = key_off + KEY_SIZE
+    block_end = hmac_off + MAC_SIZE
+    if block_end > len(data):
+        raise ValueError("integrity block extends beyond file")
 
-    key = bytes(data[key_off : key_off + 32])
+    key = bytes(data[key_off:hmac_off])
 
-    placeholder = bytes(data[hmac_off : hmac_off + 32])
-    expected_placeholder = bytes([PLACEHOLDER_BYTE] * 32)
+    placeholder = data[hmac_off:block_end]
+    expected_placeholder = bytes([PLACEHOLDER_BYTE]) * MAC_SIZE
     if placeholder != expected_placeholder:
         print(
             "WARNING: HMAC slot already contains non-placeholder data; re-patching",
@@ -173,9 +178,9 @@ def main():
 
     code_data = b"".join(data[offset : offset + size] for offset, size in ranges)
 
-    mac = hmac.new(key, code_data, "sha3_256").digest()
+    mac = hmac.new(key, code_data, "sha3_512").digest()
 
-    data[hmac_off : hmac_off + 32] = mac
+    data[hmac_off:block_end] = mac
 
     with open(binary_path, "wb") as f:
         f.write(data)

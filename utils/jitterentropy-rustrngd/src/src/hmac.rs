@@ -1,40 +1,30 @@
-use crate::jent_ffi;
+use crate::jent_ffi::{self, Sha3Ctx, SHA3_512_BLOCK_SIZE, SHA3_512_DIGEST_SIZE};
 use zeroize::Zeroize;
 
 const IPAD: u8 = 0x36;
 const OPAD: u8 = 0x5C;
 
-fn sha3_256(data: &[u8]) -> [u8; jent_ffi::JENT_SHA3_256_SIZE_DIGEST] {
-    let mut digest = [0u8; jent_ffi::JENT_SHA3_256_SIZE_DIGEST];
-    let mut ctx = jent_ffi::Sha3Ctx {
-        state: [0u64; 25],
-        partial: [0u8; jent_ffi::JENT_SHA3_256_SIZE_BLOCK],
-        msg_len: 0,
-        r: 0,
-        rword: 0,
-        digestsize: 0,
-        padding: 0,
-        initially_seeded: 0,
-    };
+fn sha3_512(parts: &[&[u8]]) -> [u8; SHA3_512_DIGEST_SIZE] {
+    let mut digest = [0; SHA3_512_DIGEST_SIZE];
+    let mut ctx = Sha3Ctx::sha3_512();
     unsafe {
-        jent_ffi::jent_sha3_256_init(&mut ctx);
-        jent_ffi::jent_sha3_update(&mut ctx, data.as_ptr(), data.len());
+        for part in parts {
+            jent_ffi::jent_sha3_update(&mut ctx, part.as_ptr(), part.len());
+        }
         jent_ffi::jent_sha3_final(&mut ctx, digest.as_mut_ptr());
     }
     ctx.zeroize();
     digest
 }
 
-/// Compute HMAC-SHA3-256 per NIST SP 800-185 / RFC 2104.
-///
-/// Returns the full 32-byte digest. The caller may truncate to `mac_len_bits`
-/// bytes (e.g. for NIST ACVP test vectors where `macLen` is specified in bits).
-pub fn hmac_sha3_256(key: &[u8], msg: &[u8]) -> [u8; jent_ffi::JENT_SHA3_256_SIZE_DIGEST] {
-    let mut k0 = [0u8; jent_ffi::JENT_SHA3_256_SIZE_BLOCK];
+/// Compute the full 64-byte HMAC-SHA3-512 tag.
+pub fn hmac_sha3_512(key: &[u8], msg: &[u8]) -> [u8; SHA3_512_DIGEST_SIZE] {
+    let mut k0 = [0; SHA3_512_BLOCK_SIZE];
 
-    if key.len() > jent_ffi::JENT_SHA3_256_SIZE_BLOCK {
-        let hashed_key = sha3_256(key);
-        k0[..jent_ffi::JENT_SHA3_256_SIZE_DIGEST].copy_from_slice(&hashed_key);
+    if key.len() > SHA3_512_BLOCK_SIZE {
+        let mut hashed_key = sha3_512(&[key]);
+        k0[..SHA3_512_DIGEST_SIZE].copy_from_slice(&hashed_key);
+        hashed_key.zeroize();
     } else {
         k0[..key.len()].copy_from_slice(key);
     }
@@ -44,15 +34,15 @@ pub fn hmac_sha3_256(key: &[u8], msg: &[u8]) -> [u8; jent_ffi::JENT_SHA3_256_SIZ
         *b ^= IPAD;
     }
 
-    let mut o_key_pad = [0u8; jent_ffi::JENT_SHA3_256_SIZE_BLOCK];
+    let mut o_key_pad = [0; SHA3_512_BLOCK_SIZE];
     for (i, b) in k0.iter().enumerate() {
         o_key_pad[i] = b ^ OPAD;
     }
 
-    let inner = sha3_256(&[&i_key_pad[..], msg].concat());
+    let mut inner = sha3_512(&[&i_key_pad, msg]);
+    let mac = sha3_512(&[&o_key_pad, &inner]);
 
-    let mac = sha3_256(&[&o_key_pad[..], &inner[..]].concat());
-
+    inner.zeroize();
     k0.zeroize();
     i_key_pad.zeroize();
     o_key_pad.zeroize();
