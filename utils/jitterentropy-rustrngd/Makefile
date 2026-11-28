@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=jitterentropy-rustrngd
 PKG_VERSION:=0.2.0
-PKG_RELEASE:=21
+PKG_RELEASE:=22
 
 PKG_LICENSE:=BSD-3-Clause
 PKG_MAINTAINER:=https://github.com/stoickish
@@ -41,7 +41,7 @@ define Package/jitterentropy-rustrngd/description
   Rust RNG daemon that feeds entropy into /dev/random using the jitterentropy
   library as its source. Designed to replace urngd. Enables jitterentropy's
   FIPS and BSI AIS 20/31 NTG.1 modes. Injects 384 bits on startup, then reseeds
-  every 512 seconds.
+  every 128 seconds.
 endef
 
 define Build/Prepare

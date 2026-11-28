@@ -315,9 +315,14 @@ fn drop_caps_sets_linux_thread_security_state() {
 
 /// Fixed reseed interval in seconds.
 ///
-/// Derived from SP 800-90C max 2^17 output bits and the assumption that
-/// /dev/random output drain is at most 256 bits/s.  2^17 / 256 = 512s.
-const RESEED_INTERVAL_SECS: u64 = 512;
+/// At an assumed kernel RNG output rate of 1024 bits/s, 2^17 bits takes 128 s.
+/// This timer controls daemon injections into the kernel's entropy pool.
+const RESEED_INTERVAL_SECS: u64 = 128;
+
+#[test]
+fn reseed_interval_is_128_seconds() {
+    assert_eq!(RESEED_INTERVAL_SECS, 128);
+}
 
 // ---------------------------------------------------------------------------
 // Integrity block — embedded at build time, verified at runtime

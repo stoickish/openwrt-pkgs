@@ -27,7 +27,7 @@ A Rust-based RNG daemon intended to replace OpenWrt's default `urngd`. Uses the 
 
 **Behavior:**
 - Runs at `START=00` — as early as possible in the boot cycle
-- Injects 384 bits of entropy into `/dev/random` immediately on startup, then reseeds every 512 seconds
+- Injects 384 bits of entropy into `/dev/random` immediately on startup and every 128 seconds thereafter
 
 **Requirements:** OpenWrt 23.05 or later (Rust toolchain support).
 

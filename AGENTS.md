@@ -86,7 +86,7 @@ Rust daemon replacing `urngd`. Requires OpenWrt 23.05+ (for `rust-package.mk` an
 
 **Resource cleanup:** The daemon loop owns the jitterentropy collector through `EntropyCollector` and the `/dev/random` descriptor through `OwnedFd`. Errors return from the loop, dropping both resources before `main` logs the error and exits.
 
-**Reseed interval:** 512 seconds (fixed). Chosen because the `/dev/random` output drain is at most 256 bits/s and 384 bits/s injection rate means `384/256 × 512 = 768` seconds of safety margin — the kernel could run uninterrupted for ~768 seconds before depleting our entropy contribution.
+**Reseed interval:** The daemon injects entropy every 128 seconds. The interval uses an assumed kernel RNG output rate of 1024 bits/s and a reference output volume of 2^17 bits. Linux manages its own RNG reseeds separately.
 
 ## filogic-optimizer
 
