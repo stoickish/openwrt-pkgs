@@ -58,9 +58,9 @@ Packages without `Cargo.toml` (currently `filogic-optimizer`) only need `PKG_REL
 
 ## jitterentropy-rustrngd
 
-Rust daemon replacing `urngd`. Requires OpenWrt 23.05+ (for `rust-package.mk` and `PKG_BUILD_DEPENDS:=rust/host`).
+Rust daemon replacing `urngd`. This package targets OpenWrt trees with the integrated Rust toolchain.
 
-**rust-package.mk location:** `rust-package.mk` lives in the packages feed (`feeds/packages/lang/rust/`), not in `include/`. Third-party feeds must reference it via `$(TOPDIR)/feeds/packages/lang/rust/rust-package.mk` — using `$(INCLUDE_DIR)/rust-package.mk` silently drops the package from the feed index during `feeds update`.
+Include `$(INCLUDE_DIR)/rust-package.mk` after `package.mk` and use `$(RUST_PKG_DEPENDS)` in the package's `DEPENDS`. The helper provides the build dependencies. The packages feed removed its `rust/host` package and Rust helpers.
 
 **Build flow:**
 1. `Build/Prepare` copies `src/` to `PKG_BUILD_DIR` and unpacks `jitterentropy-library-<ver>.tar.gz` from `DL_DIR` into `PKG_BUILD_DIR/jitterentropy-library/`

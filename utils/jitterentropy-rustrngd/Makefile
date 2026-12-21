@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=jitterentropy-rustrngd
 PKG_VERSION:=0.2.0
-PKG_RELEASE:=22
+PKG_RELEASE:=23
 
 PKG_LICENSE:=BSD-3-Clause
 PKG_MAINTAINER:=https://github.com/stoickish
@@ -17,10 +17,8 @@ JENT_LIB_URL_FILE:=v$(JENT_LIB_VERSION).tar.gz
 
 JENT_LIB_HASH:=f5eaccc9d2977c83308651be9379f09f34348398f419e8f8b5bbd95928c777ed
 
-PKG_BUILD_DEPENDS:=rust/host
-
 include $(INCLUDE_DIR)/package.mk
-include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
+include $(INCLUDE_DIR)/rust-package.mk
 
 define Download/jitterentropy-library
   FILE:=$(JENT_LIB_SOURCE)
@@ -33,6 +31,7 @@ $(eval $(call Download,jitterentropy-library))
 define Package/jitterentropy-rustrngd
   SECTION:=utils
   CATEGORY:=Utilities
+  DEPENDS:=$(RUST_PKG_DEPENDS)
   TITLE:=Jitter Entropy RNG Daemon (Rust, SP800-90B)
   URL:=https://github.com/stoickish/openwrt-pkgs
 endef
