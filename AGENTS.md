@@ -63,7 +63,7 @@ Rust daemon replacing `urngd`. This package targets OpenWrt trees with the integ
 Include `$(INCLUDE_DIR)/rust-package.mk` after `package.mk` and use `$(RUST_PKG_DEPENDS)` in the package's `DEPENDS`. The helper provides the build dependencies. The packages feed removed its `rust/host` package and Rust helpers.
 
 **Build flow:**
-1. `Build/Prepare` copies `src/` to `PKG_BUILD_DIR` and unpacks `jitterentropy-library-<ver>.tar.gz` from `DL_DIR` into `PKG_BUILD_DIR/jitterentropy-library/`
+1. OpenWrt downloads crates using the versions and checksums from `src/Cargo.lock`. Keep the lockfile in sync with Cargo.toml and verify a clean offline build after dependency changes. `Build/Prepare` vendors the crates, copies `src/` to `PKG_BUILD_DIR` and unpacks `jitterentropy-library-<ver>.tar.gz` from `DL_DIR` into `PKG_BUILD_DIR/jitterentropy-library/`
 2. `build.rs` clears `TARGET_CFLAGS` and `CFLAGS` (to exclude all OpenWrt compiler flags), parses CFLAGS from `jitterentropy-library/Makefile`, then compiles the C sources into a static lib via the `cc` crate
 3. Cargo links the static lib and produces the binary, installing it to `PKG_INSTALL_DIR`
 4. `scripts/patch-integrity.py` runs post-build. The patcher and runtime checker validate ELF headers and load segment bounds, then require a unique, complete `JENTRNG_INTG_V2` record in a readable file-backed `PT_LOAD` segment. Both hash executable `PT_LOAD` segments, excluding the ELF header, program headers, and integrity record. The patcher writes the 64-byte HMAC-SHA3-512 digest into its slot. The verifier compares the on-disk and loaded records, then verifies the digest. The daemon reuses jitterentropy's SHA-3 functions with a 72-byte rate for SHA3-512.

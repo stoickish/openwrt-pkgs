@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=jitterentropy-rustrngd
 PKG_VERSION:=0.2.0
-PKG_RELEASE:=23
+PKG_RELEASE:=24
 
 PKG_LICENSE:=BSD-3-Clause
 PKG_MAINTAINER:=https://github.com/stoickish
@@ -43,9 +43,37 @@ define Package/jitterentropy-rustrngd/description
   every 128 seconds.
 endef
 
+# Local sources have no vendor tarball. Use Cargo.lock for OpenWrt downloads.
+JENT_CRATES:=$(shell awk -F '"' '/^name = / { n=$$2 } /^version = / { v=$$2 } /^checksum = / { print n ":" v ":" $$2 }' ./src/Cargo.lock)
+
+crate_name = $(word 1,$(subst :, ,$(1)))
+crate_dir = $(call crate_name,$(1))-$(word 2,$(subst :, ,$(1)))
+crate_hash = $(word 3,$(subst :, ,$(1)))
+
+define JentCrate
+  define Download/jent-$(call crate_dir,$(1))
+    FILE:=$(call crate_dir,$(1)).crate
+    URL:=https://static.crates.io/crates/$(call crate_name,$(1))
+    HASH:=$(call crate_hash,$(1))
+  endef
+  $$(eval $$(call Download,jent-$(call crate_dir,$(1))))
+endef
+$(foreach crate,$(JENT_CRATES),$(eval $(call JentCrate,$(crate))))
+
+define UnpackCrate
+	$(TAR) -xzf "$(DL_DIR)/$(call crate_dir,$(1)).crate" -C "$(PKG_BUILD_DIR)/vendor"; \
+	printf '{"package":"%s","files":{}}\n' "$(call crate_hash,$(1))" \
+		> "$(PKG_BUILD_DIR)/vendor/$(call crate_dir,$(1))/.cargo-checksum.json";
+endef
+
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
 	$(CP) ./src/. $(PKG_BUILD_DIR)/
+	$(INSTALL_DIR) $(PKG_BUILD_DIR)/vendor $(PKG_BUILD_DIR)/.cargo
+	set -e; $(foreach crate,$(JENT_CRATES),$(call UnpackCrate,$(crate)))
+	printf '%s\n' '[source.crates-io]' 'replace-with = "vendored-sources"' \
+		'[source.vendored-sources]' 'directory = "vendor"' \
+		> $(PKG_BUILD_DIR)/.cargo/config.toml
 	mkdir -p $(PKG_BUILD_DIR)/jitterentropy-library
 	$(TAR) -xzf $(DL_DIR)/$(JENT_LIB_SOURCE) \
 		-C $(PKG_BUILD_DIR)/jitterentropy-library \
