@@ -99,3 +99,34 @@ Shell script package, no compilation. Runs once at boot (START=13, before networ
 **Init ordering:** `START=13` — fan and ASPM need no network, so the procd service runs right after `sysfsutils`/`sysctl` (both `START=11`).
 
 **fq qdisc replacement:** The kernel auto-attaches `mq` (with `fq_codel` children) to multi-queue NICs regardless of `default_qdisc`. `/etc/hotplug.d/iface/15-filogic-fq-replace` (installed from `files/filogic-fq-replace.hotplug`) fires on every `ifup` and replaces `mq` or `fq_codel` root qdiscs with `fq` via `tc qdisc replace`. Only runs when BBR is the active congestion control algorithm. SQM-managed interfaces (cake, etc.) are untouched. Requires `iproute2-tc` for the `tc` command.
+
+## ethertype-sink
+
+Release 0.1.0-r2 ships disabled. Each enabled listener specifies a Linux
+device name and a four-digit hex EtherType such as `0x8899`. All subtypes
+match. The init script checks arguments before procd registration, skips
+duplicates, and warns about common protocols once per configuration load.
+Keep protocol zero until bind. Lock the socket filter, drop privileges to
+the nobody account, then install the seccomp allowlist. Extend that policy
+only after testing the affected ABI. Link changes are monitored via
+rtnetlink. procd restarts the daemon to resolve a changed interface.
+Status checks packet socket ownership through /proc and reports seccomp
+mode. It cannot independently verify the locked BPF instructions.
+
+Run from `utils/ethertype-sink` on Linux with iproute2 and Python 3.
+Keep synthetic traffic inside a disposable network and mount namespace.
+
+```sh
+make -C src
+sh tests/test_init.sh
+cc -std=c11 -O2 -Wall -Wextra -Werror tests/test_policy.c -o /tmp/test-sink-policy
+/tmp/test-sink-policy
+sudo unshare -nm sh -ec 'mount -t sysfs sysfs /sys; python3 tests/test_sink.py'
+```
+
+On OpenWrt, run `sh test_procd.sh br-lan.3` from a temporary directory
+containing the extracted package and a copy of tests/test_procd.sh. Choose
+the correct VLAN device for the router. This starts a temporary 0x8899
+listener, tests status, termination, respawn and reload, then removes it.
+Verified on Heimdall (br-lan.3) and Asbru (br-eth.3). ARMv7 and both MIPS32
+byte orders have compile checks only.
