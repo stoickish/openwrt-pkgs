@@ -20,6 +20,7 @@ Packages are built inside an OpenWrt build tree — there is no standalone build
 # Build a specific package
 make package/jitterentropy-rustrngd/compile V=s
 make package/filogic-optimizer/compile V=s
+make package/ethertype-sink/compile V=s
 
 # Download sources first (required for jitterentropy-rustrngd)
 make package/jitterentropy-rustrngd/download
@@ -54,7 +55,7 @@ For packages with a `Cargo.toml` (currently `jitterentropy-rustrngd`):
 
 ### Non-Rust packages
 
-Packages without `Cargo.toml` (currently `filogic-optimizer`) only need `PKG_RELEASE` bumps — no other version file to sync.
+Packages without `Cargo.toml` (`filogic-optimizer` and `ethertype-sink`) only need `PKG_RELEASE` bumps — no other version file to sync.
 
 ## jitterentropy-rustrngd
 
@@ -94,15 +95,16 @@ Shell script package, no compilation. Runs once at boot (START=13, before networ
 
 **Platform detection:** Fan trip-point tweaks run when `/proc/device-tree/compatible` matches `sdg-873[34]` (covers sdg-8733, sdg-8733a, sdg-8734). All other operations run on every Filogic platform.
 
-**WED flow offload:** Handled by `/etc/hotplug.d/iface/20-filogic-wed-offload` (installed from `files/filogic-wed-offload.hotplug`), not the main script. Triggers on every `ifup` event — no interface filter. Each run does `destroy table` then recreates the flowtable with whatever `eth*`, `br-*`, `lan*`, `wan*` interfaces currently exist. This means the flowtable grows correctly as interfaces (including VLAN sub-interfaces like `br-lan.1`, `br-lan.3`) come up one by one.
+**WED flow offload:** Handled by `/etc/hotplug.d/iface/20-filogic-wed-offload` (installed from `files/filogic-wed-offload.hotplug`), not the main script. Triggers on every `ifup` event — no interface filter. When WED is enabled on `mt7915e` or `mt7996e` and eligible devices exist, the script does `destroy table` then recreates the flowtable with whatever `eth*`, `br-*`, `lan*`, `wan*` interfaces currently exist. This means the flowtable grows correctly as interfaces (including VLAN sub-interfaces like `br-lan.1`, `br-lan.3`) come up one by one.
 
-**Init ordering:** `START=13` — fan and ASPM need no network, so the procd service runs right after `sysfsutils`/`sysctl` (both `START=11`).
+**Init ordering:** `START=13` — fan, ASPM and Wi-Fi queue tuning need no network, so the procd service runs right after `sysfsutils`/`sysctl` (both `START=11`).
 
-**fq qdisc replacement:** The kernel auto-attaches `mq` (with `fq_codel` children) to multi-queue NICs regardless of `default_qdisc`. `/etc/hotplug.d/iface/15-filogic-fq-replace` (installed from `files/filogic-fq-replace.hotplug`) fires on every `ifup` and replaces `mq` or `fq_codel` root qdiscs with `fq` via `tc qdisc replace`. Only runs when BBR is the active congestion control algorithm. SQM-managed interfaces (cake, etc.) are untouched. Requires `iproute2-tc` for the `tc` command.
+**fq qdisc replacement:** The kernel auto-attaches `mq` (with `fq_codel` children) to multi-queue NICs regardless of `default_qdisc`. `/etc/hotplug.d/iface/15-filogic-fq-replace` (installed from `files/filogic-fq-replace.hotplug`) fires on every `ifup` and replaces `mq` or `fq_codel` root qdiscs with `fq` via `tc qdisc replace`. Only runs when BBR is the active congestion control algorithm. SQM-managed interfaces (cake, etc.) are untouched. The package depends on `tc-tiny` for the `tc` command.
 
 ## ethertype-sink
 
-Release 0.1.0-r2 ships disabled. Each enabled listener specifies a Linux
+The package requires `KERNEL_SECCOMP_FILTER` and `jsonfilter`.
+All listeners in `/etc/config/ethertype-sink` ship disabled. Each enabled listener specifies a Linux
 device name and a four-digit hex EtherType such as `0x8899`. All subtypes
 match. The init script checks arguments before procd registration, skips
 duplicates, and warns about common protocols once per configuration load.
